@@ -29,6 +29,14 @@ def hub(text=None):
     return types.SimpleNamespace(ask=lambda req: types.SimpleNamespace(text=text or json.dumps(SCRIPT)))
 
 
+@pytest.fixture(autouse=True)
+def _isolate(tmp_path, monkeypatch):
+    """Never write the real image cache, and never wait through real back-off delays."""
+    import time
+    monkeypatch.setattr(V, "OUT_DIR", tmp_path / "videos")
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+
+
 def png(color=(200, 80, 40)):
     from PyQt6.QtCore import QBuffer, QByteArray, QIODeviceBase
     from PyQt6.QtGui import QColor, QImage
@@ -69,10 +77,10 @@ def test_image_service_failures_return_none_not_exceptions():
     html = types.SimpleNamespace(status_code=200, headers={"content-type": "text/html"}, content=b"x" * 9000)
     tiny = types.SimpleNamespace(status_code=200, headers={"content-type": "image/png"}, content=b"x" * 10)
     err = types.SimpleNamespace(status_code=500, headers={}, content=b"")
-    for r in (html, tiny, err):
-        assert V.fetch_image("a cat", 1, get=lambda *a, **k: r) is None
+    for i, r in enumerate((html, tiny, err)):                                # a different prompt each time: "a cat" is now cached
+        assert V.fetch_image(f"case {i}", 1, get=lambda *a, **k: r, sleep=lambda s: None) is None
     def boom(*a, **k): raise OSError("offline")
-    assert V.fetch_image("a cat", 1, get=boom) is None
+    assert V.fetch_image("boom", 1, get=boom, sleep=lambda s: None) is None
     seen = {}
     V.fetch_image("a red & blue \"fox\"", 7, get=lambda url, **k: seen.update(u=url) or ok)
     assert "seed=7" in seen["u"] and " " not in seen["u"] and "image.pollinations.ai" in seen["u"]
@@ -179,3 +187,21 @@ def test_tool_registers_cleanly():
     from core.action_loader import discover_actions
     d = {x["name"]: x for x in discover_actions(Path("actions"), logger=lambda s: None).get_tool_declarations()}
     assert set(d["ai_video"]) <= {"name", "description", "parameters"}
+
+
+def test_image_service_is_retried_then_cached():
+    img = types.SimpleNamespace(status_code=200, headers={"content-type": "image/png"}, content=b"x" * 9000)
+    busy = types.SimpleNamespace(status_code=429, headers={}, content=b"")
+    seq, waits = [busy, busy, img], []
+    assert V.fetch_image("a cat", 1, get=lambda *a, **k: seq.pop(0), sleep=waits.append) == b"x" * 9000 and waits == [4, 8]
+    assert V.fetch_image("a cat", 1, get=lambda *a, **k: (_ for _ in ()).throw(AssertionError("network")), sleep=waits.append) == b"x" * 9000
+    n = []
+    assert V.fetch_image("other", 2, get=lambda *a, **k: n.append(1) or types.SimpleNamespace(status_code=403, headers={}, content=b"")) is None and len(n) == 1
+    assert V.fetch_image("down", 3, get=lambda *a, **k: busy, sleep=lambda s: None) is None
+
+
+@needs_ffmpeg
+def test_an_apostrophe_in_the_folder_name_does_not_break_assembly(tmp_path):
+    d = tmp_path / "O'Neil"; d.mkdir(); V.render_frame(None, "hi", d / "a.png", 0, title="T")
+    out = V.assemble([(d / "a.png", None, 3.0), (d / "a.png", None, 3.0)], d / "o.mp4")
+    assert out.exists() and probe(out)["seconds"] > 4

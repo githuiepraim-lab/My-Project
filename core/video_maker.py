@@ -124,15 +124,37 @@ def render_frame(src: bytes | None, caption: str, out: Path, index: int = 0, tit
     img.save(str(out), "PNG")
 
 
-def fetch_image(prompt: str, seed: int, get=None) -> bytes | None:
-    """One picture from Pollinations (free, no key). None on any failure: the caller falls back."""
+def _cache_path(prompt: str, seed: int) -> Path:
+    import hashlib
+    return OUT_DIR / ".cache" / (hashlib.sha1(f"{prompt}|{seed}|{W}x{H}".encode()).hexdigest() + ".img")
+
+
+def fetch_image(prompt: str, seed: int, get=None, sleep=None, retries: int = 3) -> bytes | None:
+    """One picture from Pollinations (free, no key). The free tier rate-limits (429) and times out, so: a disk cache (a
+    re-run costs nothing), up to `retries` tries with growing waits, then None (the caller draws a title card)."""
+    import time
+    cp = _cache_path(prompt, seed)
     try:
-        import requests
-        r = (get or requests.get)(IMAGE_URL.format(prompt=quote(prompt[:300]), w=W, h=H, seed=seed), timeout=60)
-        if r.status_code == 200 and "image" in r.headers.get("content-type", "") and len(r.content) > 4000:
-            return r.content
-    except Exception:
+        if cp.exists() and cp.stat().st_size > 4000:
+            return cp.read_bytes()
+    except OSError:
         pass
+    import requests
+    for attempt in range(retries):
+        try:
+            r = (get or requests.get)(IMAGE_URL.format(prompt=quote(prompt[:300]), w=W, h=H, seed=seed + attempt), timeout=60)
+            if r.status_code == 200 and "image" in r.headers.get("content-type", "") and len(r.content) > 4000:
+                try:
+                    cp.parent.mkdir(parents=True, exist_ok=True); cp.write_bytes(r.content)
+                except OSError:
+                    pass
+                return r.content
+            if r.status_code not in (429, 500, 502, 503, 504):
+                return None                                           # a real refusal: retrying will not help
+        except Exception:
+            pass
+        if attempt < retries - 1:
+            (sleep or time.sleep)(4 * (attempt + 1))
     return None
 
 
@@ -190,7 +212,7 @@ def assemble(frames: list[tuple[Path, Path | None, float]], out: Path) -> Path:
             _run(cmd)
             parts.append(seg)
         lst = work / "list.txt"
-        lst.write_text("\n".join(f"file '{p.as_posix()}'" for p in parts), encoding="utf-8")
+        lst.write_text("\n".join("file '" + p.as_posix().replace("'", "'\\''") + "'" for p in parts), encoding="utf-8")   # an apostrophe in a folder name (O'Neil) would break the list
         out.parent.mkdir(parents=True, exist_ok=True)
         _run([ff, "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", "-movflags", "+faststart", str(out)])
         return out
