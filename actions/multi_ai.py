@@ -32,6 +32,16 @@ def multi_ai(parameters: dict, player=None) -> str:
     targets = _split(parameters.get("models", ""))
     hub = get_hub()
     try:
+        if mode == "fleet":
+            from core.ai.orchestrator import Orchestrator
+            return Orchestrator(hub).summary()
+        if mode in ("task", "delegate"):
+            from core.ai.orchestrator import Orchestrator
+            if not prompt:
+                return "What is the task?"
+            out = Orchestrator(hub).delegate(prompt, "auto", progress=lambda m: _log(player, f"JARVIS: {m}"))
+            _log(player, f"SYS: {out.report()}")
+            return f"{out.answer}\n({out.report()})"
         if mode == "status":
             st = hub.status()
             lines = []
@@ -80,7 +90,7 @@ def multi_ai(parameters: dict, player=None) -> str:
 TOOL = {
     "name": "multi_ai",
     "description": (
-        "Use several AI services at once. mode: ask (one or more AIs answer), compare "
+        "Use the connected AIs. mode: task (ANY real task: the best-suited AI does it, or it is split among them), fleet (how many AIs are connected), ask, compare "
         "(same question to many, show each), discuss (the AIs debate, then summarise), "
         "chain (first drafts, next reviews), status (which are available). "
         "models: comma list of provider or agent names (omit = all configured). "
