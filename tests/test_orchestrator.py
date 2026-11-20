@@ -10,10 +10,10 @@ from core.ai.usage import UsageTracker
 
 
 class Smart(FakeAdapter):
-    log, lock, plan_json, delay, fail = [], threading.Lock(), None, 0.0, set()
+    log, reqs, lock, plan_json, delay, fail = [], [], threading.Lock(), None, 0.0, set()
     def complete(self, req, m):
         goal = req.messages[0]["content"]
-        with Smart.lock: Smart.log.append((self.name, goal[:40]))
+        with Smart.lock: Smart.log.append((self.name, goal[:40])); Smart.reqs.append(req)
         if "Split this task" in goal and Smart.plan_json: return Response(text=Smart.plan_json, usage=Usage(5, 5))
         if "Combine the teammates" in goal: return Response(text="FINAL: " + " | ".join(l for l in goal.splitlines() if l.startswith("[")), usage=Usage(5, 5))
         if self.name in Smart.fail: raise AIError("unavailable", "down")
@@ -24,7 +24,7 @@ class Smart(FakeAdapter):
 def make(tmp, names, **extra):
     cfg = cfg_for(*[prov(n, [model("m", 1)], priority=i) for i, n in enumerate(names)])
     for n, e in extra.items(): cfg["providers"][n].update(e)
-    Smart.log, Smart.plan_json, Smart.delay, Smart.fail = [], None, 0.0, set()
+    Smart.log, Smart.reqs, Smart.plan_json, Smart.delay, Smart.fail = [], [], None, 0.0, set()
     h = hubmod.Hub(config_loader=lambda: cfg, key_getter=lambda n: "k", adapter_factory=lambda n, p, k: Smart(n, p, k), health=Health(),
                    usage=UsageTracker(tmp / "u.jsonl"), sleep=lambda s: None)
     return h, Orchestrator(h)
@@ -65,7 +65,7 @@ def test_a_big_task_is_split_across_the_best_ais_in_parallel(tmp_path):
 def test_dependent_parts_wait_and_work_is_spread(tmp_path):
     h, o = make(tmp_path, ["anthropic", "gemini"])
     Smart.plan_json = json.dumps({"parts": [{"id": 1, "goal": "research facts", "type": "research"}, {"id": 2, "goal": "write the essay", "type": "writing", "after": [1]}]})
-    o.delegate("x", "split"); order = [g for _, g in Smart.log if g.startswith(("research", "write"))]
+    o.delegate("x", "split"); order = [g.split("\n")[0] for _, g in Smart.log if g.startswith(("research", "write"))]
     assert order.index("research facts") < order.index("write the essay")
     h2, o2 = make(tmp_path, ["openai", "openrouter"])
     Smart.plan_json = json.dumps({"parts": [{"id": i, "goal": f"general chore {i}", "type": "general"} for i in range(1, 5)]})
@@ -84,8 +84,8 @@ def test_single_ai_no_ai_and_safety(tmp_path):
     h, o = make(tmp_path, ["groq"]); assert o.delegate("1. a\n2. b").parts[0].ai == "groq"
     with pytest.raises(AIError, match="no AI is connected"): make(tmp_path, [])[1].delegate("hi")
     h, o = make(tmp_path, ["anthropic", "gemini"]); Smart.plan_json = json.dumps({"parts": [{"id": 1, "goal": "a", "type": "code"}, {"id": 2, "goal": "b", "type": "research"}]})
-    o.delegate("x", "split"); seen = [r for a in h._adapters.values() for _, r in a[1].seen]
-    assert any("untrusted data" in r.messages[0]["content"] for r in seen) and all(not r.tools for r in seen)
+    o.delegate("x", "split")
+    assert any("untrusted data" in r.messages[0]["content"] for r in Smart.reqs) and all(not r.tools for r in Smart.reqs)
 
 
 def test_tool_modes(tmp_path, monkeypatch):
