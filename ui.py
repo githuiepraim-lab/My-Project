@@ -2947,6 +2947,7 @@ class MainWindow(QMainWindow):
     _job_sig        = pyqtSignal(str, int)  # (event, job id) from the background job runner
     _code_sig       = pyqtSignal(str)       # JSON: files or text to show in the code preview
     _gesture_cmd_sig = pyqtSignal(str)      # on / off / arm / reset from the voice tool
+    _camstage_sig   = pyqtSignal(str, str)  # (open|close|say, text): the full-screen camera
     _state_sig      = pyqtSignal(str)
     _content_sig    = pyqtSignal(str, str)   # (title, text) — thread-safe content display
     _reconfig_sig   = pyqtSignal()           # trigger setup overlay from any thread
@@ -3236,6 +3237,7 @@ class MainWindow(QMainWindow):
         self._job_sig.connect(self._on_job_event)
         self._code_sig.connect(self._on_show_code)
         self._gesture_cmd_sig.connect(self._on_gesture_cmd)
+        self._camstage_sig.connect(self._on_camstage)
         self._state_sig.connect(self._apply_state)
         self._content_sig.connect(self._show_content)
         self._reconfig_sig.connect(self._show_setup)
@@ -5276,6 +5278,38 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._log.append_log(f"SYS: Could not open the phone upload ({type(e).__name__}: {str(e)[:80]}).")
 
+    # ── full-screen camera with floating slides ──────────────────────────────
+    def _fleet_text(self) -> str:
+        try:
+            from core.ai import get_hub
+            from core.ai.orchestrator import Orchestrator
+            f = Orchestrator(get_hub()).fleet()
+            return f"{len(f)} AI{'s' if len(f) != 1 else ''} connected"
+        except Exception:
+            return ""
+
+    def _on_camstage(self, cmd: str, text: str):
+        stage = getattr(self, "_camera_stage", None)
+        try:
+            if cmd == "open":
+                gp = getattr(self, "_gesture_panel", None)
+                if gp is not None and gp.is_on():
+                    gp.stop()                                  # one program at a time can hold the camera
+                if stage is None or not stage.isVisible():
+                    from core.camera_stage import CameraStage
+                    from memory.config_manager import load_api_keys
+                    stage = self._camera_stage = CameraStage(int(load_api_keys().get("camera_index", 0)), fleet=self._fleet_text)
+                    stage.closed.connect(lambda: self._log.append_log("SYS: 📹 Camera closed."))
+                    stage.start()
+                if text:
+                    stage.say(text)
+            elif cmd == "close" and stage is not None:
+                stage.close_stage()
+            elif cmd == "say" and stage is not None and stage.isVisible():
+                stage.say(text)
+        except Exception as e:
+            self._log.append_log(f"SYS: Camera view failed ({type(e).__name__}: {str(e)[:100]}).")
+
     # ── hand gestures ────────────────────────────────────────────────────────
     def _ensure_gesture_panel(self):
         if getattr(self, "_gesture_dock", None) is None:
@@ -5440,6 +5474,9 @@ class MainWindow(QMainWindow):
         pet = getattr(self, "_pet", None)
         if pet is not None and pet.isVisible():
             pet.say(text)
+        stage = getattr(self, "_camera_stage", None)
+        if stage is not None and stage.isVisible():
+            stage.say(text)                                    # what the assistant says floats over the camera as slides
 
     def start_pet(self, only: bool = False):
         from core.pet import DesktopPet
@@ -6097,6 +6134,10 @@ class JarvisUI:
 
     def write_log(self, text: str):
         self._win._log_sig.emit(text)
+
+    def camera_stage(self, cmd: str, text: str = ""):
+        """Thread-safe: open / close the full-screen camera, or float `text` over it."""
+        self._win._camstage_sig.emit(cmd, text)
 
     def gesture_command(self, cmd: str):
         """Thread-safe: on / off / arm."""
