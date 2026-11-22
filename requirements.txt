@@ -10,7 +10,7 @@
 # PyQt6 and numpy also carry the holographic avatar: the head is rendered in
 # software with QPainter and posed with numpy, so the face costs no extra
 # package, no OpenGL and no GPU. Nothing below was added for it.
-PyQt6>=6.6,<7
+PyQt6>=6.6,<6.12      # 6.12 dropped QtPdf (in-app PDF preview) from the wheel; 6.11 has it
 sounddevice>=0.4,<1
 numpy>=1.24,<3
 google-genai>=2.8.0,<3
