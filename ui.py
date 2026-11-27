@@ -2948,6 +2948,7 @@ class MainWindow(QMainWindow):
     _code_sig       = pyqtSignal(str)       # JSON: files or text to show in the code preview
     _gesture_cmd_sig = pyqtSignal(str)      # on / off / arm / reset from the voice tool
     _camstage_sig   = pyqtSignal(str, str)  # (open|close|say, text): the full-screen camera
+    _object_sig     = pyqtSignal(str)       # JSON 3D object spec to float on the camera ('' hides it)
     _state_sig      = pyqtSignal(str)
     _content_sig    = pyqtSignal(str, str)   # (title, text) — thread-safe content display
     _reconfig_sig   = pyqtSignal()           # trigger setup overlay from any thread
@@ -3238,6 +3239,7 @@ class MainWindow(QMainWindow):
         self._code_sig.connect(self._on_show_code)
         self._gesture_cmd_sig.connect(self._on_gesture_cmd)
         self._camstage_sig.connect(self._on_camstage)
+        self._object_sig.connect(self._on_object)
         self._state_sig.connect(self._apply_state)
         self._content_sig.connect(self._show_content)
         self._reconfig_sig.connect(self._show_setup)
@@ -5310,6 +5312,20 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._log.append_log(f"SYS: Camera view failed ({type(e).__name__}: {str(e)[:100]}).")
 
+    def _on_object(self, spec: str):
+        """Qt thread: open the camera if needed and float the 3D object over it."""
+        try:
+            if not spec:
+                st = getattr(self, "_camera_stage", None)
+                if st is not None: st.hide_object()
+                return
+            from core.object3d import parse_spec
+            scene = parse_spec(spec)
+            self._on_camstage("open", "")
+            self._camera_stage.show_object(scene)
+        except Exception as e:
+            self._log.append_log(f"SYS: 3D view failed ({type(e).__name__}: {str(e)[:100]}).")
+
     # ── hand gestures ────────────────────────────────────────────────────────
     def _ensure_gesture_panel(self):
         if getattr(self, "_gesture_dock", None) is None:
@@ -6138,6 +6154,10 @@ class JarvisUI:
     def camera_stage(self, cmd: str, text: str = ""):
         """Thread-safe: open / close the full-screen camera, or float `text` over it."""
         self._win._camstage_sig.emit(cmd, text)
+
+    def camera_object(self, spec_json: str):
+        """Thread-safe: float a 3D object (JSON spec) on the full-screen camera; '' hides it."""
+        self._win._object_sig.emit(spec_json)
 
     def gesture_command(self, cmd: str):
         """Thread-safe: on / off / arm."""
