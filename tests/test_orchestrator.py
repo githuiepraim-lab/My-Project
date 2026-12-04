@@ -91,5 +91,5 @@ def test_single_ai_no_ai_and_safety(tmp_path):
 def test_tool_modes(tmp_path, monkeypatch):
     import actions.multi_ai as m
     h, _ = make(tmp_path, ["anthropic", "gemini"]); monkeypatch.setattr(m, "get_hub", lambda: h)
-    assert "2 AIs connected" in m.multi_ai({"mode": "fleet"}) and "Done by anthropic" in m.multi_ai({"mode": "task", "prompt": "fix this python bug"})
+    assert "2 AIs connected" in m.multi_ai({"mode": "fleet"}) and "Done by" in m.multi_ai({"mode": "task", "prompt": "tell me something nice about Kenya"})
     assert "What is the task" in m.multi_ai({"mode": "task"})

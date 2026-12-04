@@ -39,9 +39,10 @@ def multi_ai(parameters: dict, player=None) -> str:
             from core.ai.orchestrator import Orchestrator
             if not prompt:
                 return "What is the task?"
-            out = Orchestrator(hub).delegate(prompt, "auto", progress=lambda m: _log(player, f"JARVIS: {m}"))
-            _log(player, f"SYS: {out.report()}")
-            return f"{out.answer}\n({out.report()})"
+            from core.ai.pro import Pro
+            res = Pro(hub).run(prompt, "auto", progress=lambda m: _log(player, f"JARVIS: {m}"))          # code / essays / hard questions get the pro pipeline
+            _log(player, f"SYS: {res.note()}")
+            return f"{res.answer}\n{res.note()}"
         if mode == "status":
             st = hub.status()
             lines = []
