@@ -33,6 +33,9 @@ class Scene:
     name: str
     facts: list[str] = field(default_factory=list)
     parts: list[Part] = field(default_factory=list)
+    built: tuple | None = None          # a ready-to-draw mesh (downloaded models); parts-based scenes are built on demand
+    source: str = "built-in"
+    credit: str = ""
 
 
 def _num(v, lo, hi, default):
@@ -289,3 +292,34 @@ def make_spec(hub, request: str) -> Scene:
     r = hub.ask(Request(messages=[{"role": "user", "content": f"Object: {request[:120]}"}], system=SPEC_PROMPT, task="code", min_tier=1,
                         max_output_tokens=1400, timeout=90, cacheable=False))
     return parse_spec(r.text)
+
+
+FACTS_PROMPT = "Give 4 short, true, specific facts about the object, each under 20 words. Reply ONLY JSON: {\"facts\": [\"...\"]}. If unsure of something, leave it out."
+
+
+def _facts(hub, name: str) -> list[str]:
+    try:
+        from core.ai.types import Request
+        t = hub.ask(Request(messages=[{"role": "user", "content": name[:80]}], system=FACTS_PROMPT, task="research", max_output_tokens=300, timeout=40, cacheable=False)).text
+        return [str(f)[:160] for f in json.loads(t[t.find("{"):t.rfind("}") + 1]).get("facts", [])][:5]
+    except Exception:
+        return []
+
+
+def make_scene(hub, request: str, online: bool = True, library=None) -> Scene:
+    """ANY object: 1) a built-in model  2) a real model from the free online libraries  3) a model the AI designs from primitives.
+    `source` records which, so the screen never pretends a sketch is a scan."""
+    s = find_builtin(request)
+    if s:
+        return s
+    if online:
+        try:
+            from core.model_sources import Library
+            m = (library or Library()).find(request)
+        except Exception:
+            m = None
+        if m is not None:
+            return Scene(m.name[:40], _facts(hub, m.name) if hub else [], [], m.built(), "online", m.credit)
+    s = make_spec(hub, request)
+    s.source = "AI-designed (approximate)"
+    return s

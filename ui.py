@@ -5319,8 +5319,16 @@ class MainWindow(QMainWindow):
                 st = getattr(self, "_camera_stage", None)
                 if st is not None: st.hide_object()
                 return
-            from core.object3d import parse_spec
-            scene = parse_spec(spec)
+            import json as _json
+            from core.object3d import Scene, parse_spec
+            d = _json.loads(spec)
+            if d.get("mesh"):                                      # a real downloaded model, passed as a file
+                import numpy as np
+                z = np.load(d["mesh"])
+                scene = Scene(str(d.get("name", "object"))[:40], list(d.get("facts", []))[:6], [], (z["V"], z["F"], z["C"], np.zeros((0, 3)), []),
+                              str(d.get("source", "online")), str(d.get("credit", "")))
+            else:
+                scene = parse_spec(d); scene.source = str(d.get("source", scene.source))
             self._on_camstage("open", "")
             self._camera_stage.show_object(scene)
         except Exception as e:

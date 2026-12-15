@@ -92,7 +92,7 @@ class CameraStage(QWidget):
     # ── the 3D object ───────────────────────────────────────────────────────
     def show_object(self, scene, announce: bool = True) -> None:
         """Float a 3D model over the camera picture; its facts appear as slides."""
-        self.scene, self._built = scene, self._O3.build(scene)
+        self.scene, self._built = scene, (scene.built if getattr(scene, "built", None) is not None else self._O3.build(scene))
         self.view.reset(); self._facts, self._fact_i = list(scene.facts), 0
         if announce:
             self.queue.clear(); self.say(scene.name + "."); [self.say(f) for f in scene.facts[:3]]
