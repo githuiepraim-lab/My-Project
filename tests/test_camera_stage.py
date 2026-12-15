@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import QApplication
 
 _APP = QApplication.instance() or QApplication([])
 from core import camera_stage as CS
+from core import object3d as O
 from core.camera_stage import CameraStage, SlideQueue, slide_seconds, split_slides
 
 
@@ -60,6 +61,11 @@ def wait(cond, secs=3):
 def grab(stage): return stage.grab().toImage()
 
 
+def lit(im, x0=0, x1=None):
+    a = np.frombuffer(im.constBits().asstring(im.sizeInBytes()), np.uint8).reshape(im.height(), im.bytesPerLine() // 4, 4)[:, :im.width(), :3]
+    return a[:, x0:x1].sum(2) > 330
+
+
 def test_the_stage_goes_full_screen_shows_the_picture_and_floats_slides():
     cam = Cam(); st = CameraStage(capture=lambda: cam, fleet=lambda: "3 AIs connected")
     st.resize(960, 540); st.start(fullscreen=False)
@@ -69,7 +75,7 @@ def test_the_stage_goes_full_screen_shows_the_picture_and_floats_slides():
     before = grab(st)
     st.say("The report is ready and the numbers look good."); time.sleep(CS.FADE_IN + 0.2); _APP.processEvents(); st.repaint()
     after = grab(st)
-    assert any(before.pixelColor(x, 400) != after.pixelColor(x, 400) for x in range(200, 760, 20))     # a slide panel floats over it
+    assert any(before.pixelColor(x, y) != after.pixelColor(x, y) for x in range(30, 200, 10) for y in range(120, 400, 20))     # the slide shows in the LEFT panel, not over the picture's middle
     st.close_stage(); assert cam.released
 
 
@@ -103,3 +109,65 @@ def test_tool_and_app_wiring():
     from core.action_loader import discover_actions
     d = {x["name"]: x for x in discover_actions(Path("actions"), logger=lambda s: None).get_tool_declarations()}
     assert "FULL SCREEN" in d["camera_stage"]["description"]
+
+
+# ── side panels: slides on the left, earlier conversation on the right, both minimisable ──────────────
+def _stage(history=None):
+    st = CameraStage(capture=lambda: Cam(), tracker=types.SimpleNamespace(detect=lambda r, t: []), history=history if history is not None else [])
+    st.resize(1200, 675); st.start(fullscreen=False); wait(lambda: st._img is not None); st.repaint(); return st
+
+
+def _diff(a, b, xs, ys): return any(a.pixelColor(x, y) != b.pixelColor(x, y) for x in xs for y in ys)
+
+
+def test_words_float_in_side_panels_and_the_middle_stays_clear():
+    st = _stage([("You", "hello"), ("JARVIS", "Hi there, how can I help?")])
+    base = grab(st); st.say("A long sentence for the side panel to show clearly."); time.sleep(CS.FADE_IN + 0.2); _APP.processEvents(); st.repaint(); after = grab(st)
+    assert _diff(base, after, range(30, 250, 8), range(110, 420, 15))                        # left panel changed
+    assert not _diff(base, after, range(420, 780, 20), range(150, 520, 20))                  # the middle (picture / 3D object) was left alone
+    assert set(st._hit) >= {"left_min", "right_min", "left", "right"}
+    st.close_stage()
+
+
+def test_earlier_conversation_is_shown_on_the_right_and_scrolls():
+    hist = [("You" if i % 2 == 0 else "JARVIS", f"message number {i}") for i in range(30)]
+    st = _stage(hist); with_hist = grab(st)
+    st.history = []; st.repaint(); empty = grab(st)
+    assert _diff(with_hist, empty, range(960, 1180, 8), range(110, 560, 15))                 # history text sits in the right panel
+    st.history = hist; st.repaint(); a = grab(st)
+    st.wheelEvent(types.SimpleNamespace(angleDelta=lambda: types.SimpleNamespace(y=lambda: 120), position=lambda: st._hit["right"].center())); st.repaint()
+    assert st.hist_scroll == 1 and _diff(a, grab(st), range(960, 1180, 8), range(110, 560, 15))       # scrolled back to older messages
+    st._gesture("swipe_down"); assert st.hist_scroll == 0
+    st._gesture("swipe_up"); st._gesture("swipe_up"); assert st.hist_scroll == 2
+    st.close_stage()
+
+
+def test_panels_minimise_to_tabs_by_click_key_and_gesture_and_the_object_gets_wider():
+    st = _stage([("You", "x")]); st.show_object(O.find_builtin("solar system"))
+    rects = []; real = st._O3.render
+    st._O3 = types.SimpleNamespace(**{**vars(O), "render": lambda p, d, rect, *a, **k: (rects.append(rect.width()), real(p, d, rect, *a, **k))[1]}) if False else st._O3
+    import core.object3d as O3mod
+    orig = O3mod.render; O3mod.render = lambda p, d, rect, *a, **k: (rects.append(rect.width()), orig(p, d, rect, *a, **k))[1]
+    st.repaint(); open_w = rects[-1]
+    st.mousePressEvent(types.SimpleNamespace(position=lambda: st._hit["left_min"].center())); assert st.left_open is False
+    st.mousePressEvent(types.SimpleNamespace(position=lambda: st._hit["right_min"].center())); assert st.right_open is False
+    st.repaint(); assert {"left_tab", "right_tab"} <= set(st._hit) and "left_min" not in st._hit
+    st.repaint(); assert rects[-1] > open_w * 1.4                                            # the model (and its labels) get the room the panels gave up
+    st.mousePressEvent(types.SimpleNamespace(position=lambda: st._hit["left_tab"].center())); assert st.left_open is True              # a tab brings the panel back
+    QTest.keyClick(st, Qt.Key.Key_M); assert (st.left_open, st.right_open) == (False, False)
+    QTest.keyClick(st, Qt.Key.Key_M); assert (st.left_open, st.right_open) == (True, True)
+    QTest.keyClick(st, Qt.Key.Key_H); assert st.right_open is False
+    st._gesture("three"); assert st.left_open is False
+    st._gesture("ok"); assert st.right_open is True
+    O3mod.render = orig; st.close_stage()
+
+
+def test_app_records_both_sides_of_the_conversation_for_the_stage():
+    ui = pytest.importorskip("ui")
+    fake = types.SimpleNamespace(_conversation=[], hud=types.SimpleNamespace(_avatar=types.SimpleNamespace(react_to_text=lambda t: None)), _pet=None, _camera_stage=None)
+    ui.MainWindow._on_heard(fake, "show me an engine"); ui.MainWindow._on_say(fake, "Here is an engine.")
+    assert fake._conversation == [("You", "show me an engine"), ("JARVIS", "Here is an engine.")]
+    for i in range(200): ui.MainWindow._on_heard(fake, str(i))
+    assert len(fake._conversation) == 80
+    got = []; ui.JarvisUI.heard(types.SimpleNamespace(_win=types.SimpleNamespace(_heard_sig=types.SimpleNamespace(emit=got.append))), "hi"); assert got == ["hi"]
+    assert "ui.heard(full_in)" in open("main.py", encoding="utf-8").read()

@@ -1567,6 +1567,8 @@ class JarvisLive:
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
+                                try: self.ui.heard(full_in)
+                                except Exception: pass
                                 try:
                                     # Preferences the user states are only QUEUED;
                                     # nothing is kept until they approve it.

@@ -64,7 +64,7 @@ class CameraStage(QWidget):
     _hands = pyqtSignal(object)
     closed = pyqtSignal()
 
-    def __init__(self, camera_index: int = 0, capture=None, fleet=lambda: "", tracker=None, parent=None) -> None:
+    def __init__(self, camera_index: int = 0, capture=None, fleet=lambda: "", tracker=None, history=None, parent=None) -> None:
         super().__init__(parent, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.setStyleSheet("background:black;")
         self.camera_index, self._capture_factory, self._fleet = camera_index, capture, fleet
@@ -83,6 +83,9 @@ class CameraStage(QWidget):
         self.engine = G.GestureEngine(require_arm=False)
         self.view, self.scene, self._built, self._labels, self._last_hands, self._facts, self._fact_i = O3.ObjectView(), None, None, True, [], [], 0
         self._t_last, self._drag = time.monotonic(), None
+        self.history = history if history is not None else []          # [(who, text)] shared with the app: the earlier conversation
+        self.left_open = self.right_open = True                       # the side panels minimise to a tab at the screen edge
+        self.hist_scroll, self._hit = 0, {}
         self._tick = QTimer(self); self._tick.timeout.connect(self._advance); self._tick.start(33)
 
     def say(self, text: str) -> None:
@@ -124,11 +127,22 @@ class CameraStage(QWidget):
             self.view.reset()
         elif g == "peace":
             self._labels = not self._labels
+        elif g == "three":
+            self.left_open = not self.left_open
+        elif g == "ok":
+            self.right_open = not self.right_open
+        elif g in ("swipe_up", "swipe_down"):
+            self.hist_scroll = max(0, min(max(0, len(self.history) - 1), self.hist_scroll + (1 if g == "swipe_up" else -1)))
         elif g in ("thumbs_up", "thumbs_down"):
             self.view.zoom_by(1.25 if g == "thumbs_up" else 0.8)
 
     def mousePressEvent(self, e) -> None:
-        self._drag = e.position()
+        pos = e.position()
+        for key, attr in (("left_min", "left_open"), ("left_tab", "left_open"), ("right_min", "right_open"), ("right_tab", "right_open")):
+            r = self._hit.get(key)
+            if r is not None and r.contains(pos):
+                setattr(self, attr, not getattr(self, attr)); return
+        self._drag = pos
 
     def mouseMoveEvent(self, e) -> None:
         if self._drag is not None and self.scene is not None:
@@ -138,7 +152,11 @@ class CameraStage(QWidget):
         self._drag = None
 
     def wheelEvent(self, e) -> None:
-        self.view.zoom_by(1.1 if e.angleDelta().y() > 0 else 0.9)
+        r = self._hit.get("right")
+        if r is not None and self.right_open and r.contains(e.position()):          # over the history: scroll it
+            self.hist_scroll = max(0, min(max(0, len(self.history) - 1), self.hist_scroll + (1 if e.angleDelta().y() > 0 else -1)))
+        else:
+            self.view.zoom_by(1.1 if e.angleDelta().y() > 0 else 0.9)
 
     def start(self, fullscreen: bool = True) -> None:
         if self.tracker is None:
@@ -195,6 +213,11 @@ class CameraStage(QWidget):
     def keyPressEvent(self, e) -> None:
         if e.key() == Qt.Key.Key_Escape:
             self.close_stage()
+        elif e.key() == Qt.Key.Key_M:                                  # M: minimise / restore both side panels
+            both = self.left_open or self.right_open
+            self.left_open = self.right_open = not both
+        elif e.key() == Qt.Key.Key_H:
+            self.right_open = not self.right_open
 
     def paintEvent(self, _e) -> None:
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
@@ -207,23 +230,65 @@ class CameraStage(QWidget):
             p.setPen(QColor(255, 120, 120)); p.setFont(QFont("Arial", 20)); p.drawText(self.rect(), int(Qt.AlignmentFlag.AlignCenter), self.error)
         p.setFont(QFont("Arial", max(10, H // 70), QFont.Weight.Bold)); p.setPen(QColor(0, 230, 255, 230))
         p.drawText(24, 40, "● LIVE" + (f"   ·   {self._fleet()}" if self._fleet() else "")); p.setPen(QColor(255, 255, 255, 150)); p.drawText(24, 40 + H // 40, "Esc to close")
-        if self._built is not None:                                   # the 3D object floats in the middle, over a gentle dimming
+        pw, top, bot = int(W * 0.23), 70, 60
+        L, R = QRectF(16, top, pw, H - top - bot), QRectF(W - 16 - pw, top, pw, H - top - bot)
+        edge_l, edge_r = (L.right() + 16 if self.left_open else 64), (R.left() - 16 if self.right_open else W - 64)
+        if self._built is not None:                                   # the 3D object floats in the middle, between the side panels
             p.fillRect(0, 0, W, H, QColor(0, 0, 0, 90))
-            self._O3.render(p, self._built, QRect(int(W * 0.1), int(H * 0.06), int(W * 0.8), int(H * 0.72)), self.view.yaw, self.view.pitch, self.view.zoom, self._labels)
-            p.setPen(QColor(255, 255, 255, 150)); p.setFont(QFont("Arial", max(10, H // 70)))
-            p.drawText(24, H - 24, "Move a hand to turn · two hands apart/together to zoom · fist = reset · swipe = next fact · peace = labels" + (f"   [{self.gesture_note}]" if self.gesture_note else ""))
-        if self._last_hands:                                          # show what the camera sees of your hands
+            self._O3.render(p, self._built, QRect(int(edge_l), int(H * 0.06), int(edge_r - edge_l), int(H * 0.72)), self.view.yaw, self.view.pitch, self.view.zoom, self._labels)
+            credit = getattr(self.scene, "credit", "") or getattr(self.scene, "source", "")
+            if credit:
+                p.setPen(QColor(255, 255, 255, 130)); p.setFont(QFont("Arial", max(9, H // 80))); p.drawText(int(edge_l), int(H * 0.80), f"Model: {credit}")
+        p.setPen(QColor(255, 255, 255, 150)); p.setFont(QFont("Arial", max(10, H // 70)))
+        p.drawText(24, H - 24, "Hand = turn · two hands = zoom · fist = reset · swipe ←→ facts, ↑↓ history · 3 fingers = hide/show text · OK = history · M = minimise · Esc = close"
+                   + (f"   [{self.gesture_note}]" if self.gesture_note else ""))
+        if self._last_hands:                                          # what the camera sees of your hands
             p.setPen(QColor(0, 230, 255, 120))
             for hd in self._last_hands:
                 pts = [QPointF(x * W, y * H) for x, y, _ in hd.landmarks]
                 for a_, b_ in self._G.CONNECTIONS:
                     p.drawLine(pts[a_], pts[b_])
-        text, a = self.queue.current(time.monotonic())
-        if text and a > 0:
-            f = QFont("Arial", max(18, H // 22), QFont.Weight.DemiBold); p.setFont(f)
-            r = p.boundingRect(QRectF(W * 0.12, 0, W * 0.76, H), int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter), text)
-            box = QRectF(r.left() - 36, H * 0.70 - 24 - (r.height() if r.height() > H * 0.2 else 0) + (1 - a) * 24, r.width() + 72, r.height() + 48)
-            path = QPainterPath(); path.addRoundedRect(box, 26, 26)
-            p.setOpacity(a); p.fillPath(path, QColor(5, 12, 22, 190)); p.setPen(QColor(0, 220, 255, 160)); p.drawPath(path)
-            p.setPen(QColor(255, 255, 255)); p.drawText(box.adjusted(36, 24, -36, -24), int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter), text)
+        self._hit = {}
+        self._side_panel(p, L, "Now", self.left_open, "left", W, H)
+        self._side_panel(p, R, "Earlier", self.right_open, "right", W, H)
         p.end()
+
+    def _side_panel(self, p, rect, title: str, open_: bool, side: str, W: int, H: int) -> None:
+        """A translucent text panel: LEFT = the slide being said, RIGHT = the earlier conversation. Click its – (or press M) to minimise it to a tab."""
+        from PyQt6.QtGui import QFontMetrics
+        if not open_:
+            tab = QRectF(0 if side == "left" else W - 44, H * 0.42, 44, 110)
+            path = QPainterPath(); path.addRoundedRect(tab, 14, 14); p.fillPath(path, QColor(5, 12, 22, 200)); p.setPen(QColor(0, 220, 255, 170)); p.drawPath(path)
+            p.setFont(QFont("Arial", max(11, H // 60), QFont.Weight.Bold)); p.setPen(QColor(0, 230, 255))
+            p.drawText(tab, int(Qt.AlignmentFlag.AlignCenter), "💬" if side == "left" else "🕘")
+            self._hit[side + "_tab"] = tab
+            return
+        path = QPainterPath(); path.addRoundedRect(rect, 22, 22)
+        p.fillPath(path, QColor(5, 12, 22, 170)); p.setPen(QColor(0, 220, 255, 140)); p.drawPath(path)
+        p.setFont(QFont("Arial", max(11, H // 60), QFont.Weight.Bold)); p.setPen(QColor(0, 230, 255))
+        p.drawText(QRectF(rect.left() + 16, rect.top() + 8, rect.width() - 60, 30), int(Qt.AlignmentFlag.AlignVCenter), title.upper())
+        btn = QRectF(rect.right() - 40, rect.top() + 8, 30, 30); p.drawText(btn, int(Qt.AlignmentFlag.AlignCenter), "–")
+        self._hit[side + "_min"], self._hit[side] = btn, rect
+        inner = QRectF(rect.left() + 16, rect.top() + 48, rect.width() - 32, rect.height() - 60)
+        if side == "left":
+            text, a = self.queue.current(time.monotonic())
+            if text and a > 0:
+                p.setOpacity(a); p.setFont(QFont("Arial", max(15, H // 38), QFont.Weight.DemiBold)); p.setPen(QColor(255, 255, 255))
+                p.drawText(inner.adjusted(0, (1 - a) * 18, 0, 0), int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text)
+                p.setOpacity(1)
+            if len(self.queue.items) > 1:
+                p.setFont(QFont("Arial", max(9, H // 85))); p.setPen(QColor(255, 255, 255, 120)); p.drawText(inner, int(Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight), f"+{len(self.queue.items) - 1} more")
+            return
+        f = QFont("Arial", max(10, H // 75)); p.setFont(f); fm = QFontMetrics(f)
+        msgs = self.history[:len(self.history) - self.hist_scroll] if self.hist_scroll else self.history
+        y = inner.bottom()
+        for who, text in reversed(msgs[-40:]):
+            line = f"{who}: {text}"
+            h = fm.boundingRect(0, 0, int(inner.width()), 4000, int(Qt.TextFlag.TextWordWrap), line).height() + 10
+            if y - h < inner.top():
+                break
+            p.setPen(QColor(120, 230, 255) if who == "JARVIS" else QColor(255, 210, 120))
+            p.drawText(QRectF(inner.left(), y - h, inner.width(), h), int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignTop), line)
+            y -= h
+        if not msgs:
+            p.setPen(QColor(255, 255, 255, 110)); p.drawText(inner, int(Qt.TextFlag.TextWordWrap), "Earlier conversation will appear here.")

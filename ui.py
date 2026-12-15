@@ -2949,6 +2949,7 @@ class MainWindow(QMainWindow):
     _gesture_cmd_sig = pyqtSignal(str)      # on / off / arm / reset from the voice tool
     _camstage_sig   = pyqtSignal(str, str)  # (open|close|say, text): the full-screen camera
     _object_sig     = pyqtSignal(str)       # JSON 3D object spec to float on the camera ('' hides it)
+    _heard_sig      = pyqtSignal(str)       # what the user just said (for the conversation history)
     _state_sig      = pyqtSignal(str)
     _content_sig    = pyqtSignal(str, str)   # (title, text) — thread-safe content display
     _reconfig_sig   = pyqtSignal()           # trigger setup overlay from any thread
@@ -3240,6 +3241,8 @@ class MainWindow(QMainWindow):
         self._gesture_cmd_sig.connect(self._on_gesture_cmd)
         self._camstage_sig.connect(self._on_camstage)
         self._object_sig.connect(self._on_object)
+        self._conversation: list = []
+        self._heard_sig.connect(self._on_heard)
         self._state_sig.connect(self._apply_state)
         self._content_sig.connect(self._show_content)
         self._reconfig_sig.connect(self._show_setup)
@@ -5300,7 +5303,7 @@ class MainWindow(QMainWindow):
                 if stage is None or not stage.isVisible():
                     from core.camera_stage import CameraStage
                     from memory.config_manager import load_api_keys
-                    stage = self._camera_stage = CameraStage(int(load_api_keys().get("camera_index", 0)), fleet=self._fleet_text)
+                    stage = self._camera_stage = CameraStage(int(load_api_keys().get("camera_index", 0)), fleet=self._fleet_text, history=self._conversation)
                     stage.closed.connect(lambda: self._log.append_log("SYS: 📹 Camera closed."))
                     stage.start()
                 if text:
@@ -5489,8 +5492,15 @@ class MainWindow(QMainWindow):
             self._files_dock.raise_()
 
     # ── desktop pet ─────────────────────────────────────────────────────────
+    def _on_heard(self, text: str):
+        self._conversation.append(("You", text)); del self._conversation[:-80]
+
     def _on_say(self, text: str):
         """Runs on the Qt thread: the face reacts and the pet speaks."""
+        try:
+            self._conversation.append(("JARVIS", text)); del self._conversation[:-80]
+        except Exception:
+            pass
         try:
             self.hud._avatar.react_to_text(text)
         except Exception:
@@ -6162,6 +6172,10 @@ class JarvisUI:
     def camera_stage(self, cmd: str, text: str = ""):
         """Thread-safe: open / close the full-screen camera, or float `text` over it."""
         self._win._camstage_sig.emit(cmd, text)
+
+    def heard(self, text: str):
+        """Thread-safe: remember what the user said, for the camera screen's conversation history."""
+        self._win._heard_sig.emit(str(text))
 
     def camera_object(self, spec_json: str):
         """Thread-safe: float a 3D object (JSON spec) on the full-screen camera; '' hides it."""
