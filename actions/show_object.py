@@ -19,7 +19,9 @@ def show_object(parameters: dict, player=None) -> str:
         from core.object3d import make_scene
         scene = make_scene(get_hub(), name)
     except Exception as e:
-        return f"Sir, I could not build a 3D model of that ({type(e).__name__}: {str(e)[:80]})."
+        from core.object3d import ModelError, explain_ai_error
+        why = str(e) if isinstance(e, ModelError) else explain_ai_error(e)
+        return f"I could not build a 3D model of '{name}': {why}"
     import json
     from dataclasses import asdict
     if scene.built is not None:                                   # a real downloaded model: hand it over as a file, not as JSON

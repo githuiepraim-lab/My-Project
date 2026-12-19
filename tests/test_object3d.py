@@ -123,7 +123,7 @@ def test_make_spec_uses_builtins_without_the_ai_and_asks_the_ai_for_anything_els
     h = FakeHub(json.dumps({"name": "Heart", "facts": ["Pumps blood."], "parts": [{"shape": "sphere", "size": [1], "color": "#cc2233", "label": "ventricle"}]}))
     assert O.make_spec(h, "the solar system").name == "Solar system" and h.calls == 0
     assert O.make_spec(h, "human heart").name == "Heart" and h.calls == 1
-    with pytest.raises(ValueError): O.make_spec(FakeHub("I cannot"), "thing")
+    with pytest.raises(O.ModelError): O.make_spec(FakeHub("I cannot"), "thing")
 
 
 # ── on the camera stage ───────────────────────────────────────────────────────────────────
@@ -212,3 +212,112 @@ def test_tool_and_app_wiring(monkeypatch):
     from core.action_loader import discover_actions
     d = {x["name"]: x for x in discover_actions(Path("actions"), logger=lambda s: None).get_tool_declarations()}
     assert "3D" in d["show_object"]["description"]
+
+
+# ── animation, rotated parts, honest errors ──────────────────────────────────────────────────
+def P(shape="sphere", pos=(0, 0, 0), size=(0.5,), **kw): return {"shape": shape, "pos": list(pos), "size": list(size), "color": "#ff8800", **kw}
+
+
+def test_rotation_mirroring_and_animation_specs_are_validated():
+    s = O.parse_spec({"parts": [P("cylinder", (1, 0, 0), (0.3, 0.1, 0.3), rot=[0, 0, 999], mirror="x", anim={"kind": "spin", "axis": "x", "speed": 5000}),
+                                P(anim={"kind": "dance"}), P(anim={"kind": "swing", "axis": "q", "speed": 0, "amp": 500, "pivot": [9, 0, 0]}), P(anim="spin")]})
+    a, m, b, c, d = s.parts
+    assert a.rot == (0, 0, 360) and a.anim["speed"] == 720 and m.pos == (-1, 0, 0) and m.anim == a.anim and m.label == ""       # mirrored copy keeps rotation and motion
+    assert b.anim is None and c.anim["axis"] == "y" and c.anim["amp"] == 90 and c.anim["speed"] == 0.05 and c.anim["pivot"] == [3.0, 0, 0] and d.anim is None
+    assert len(O.parse_spec({"parts": [P(mirror="x", pos=(1, 0, 0))] * 200}).parts) == O.MAX_PARTS
+
+
+def test_a_rotated_cylinder_lies_on_its_side():
+    up = O.mesh(O.Part("cylinder", (0, 0, 0), (0.3, 1.0, 0.3), "#fff"))[0]; side = O.mesh(O.Part("cylinder", (0, 0, 0), (0.3, 1.0, 0.3), "#fff", "", (90, 0, 0)))[0]
+    assert np.ptp(up[:, 1]) > 1.9 and np.ptp(up[:, 2]) < 0.7 and np.ptp(side[:, 2]) > 1.9 and np.ptp(side[:, 1]) < 0.7
+
+
+def anim_scene(**anim):
+    return O.parse_spec({"parts": [P(pos=(1, 0, 0), size=(0.2,), anim=anim, label="x"), P(pos=(0, 1, 0), size=(0.2,))]})
+
+
+@pytest.mark.parametrize("anim,check", [
+    ({"kind": "spin", "axis": "y", "speed": 90}, lambda c0, c1, v0, v1: np.allclose(c0, c1) and not np.allclose(v0, v1)),           # turns in place: centre fixed, surface moves
+    ({"kind": "orbit", "axis": "y", "speed": 90}, lambda c0, c1, v0, v1: np.allclose(c1, [0, 0, -1], atol=1e-9) and abs(np.linalg.norm(c1) - 1) < 1e-9),   # quarter circle round the origin
+    ({"kind": "pulse", "speed": 0.25, "amp": 0.2}, lambda c0, c1, v0, v1: np.allclose(c0, c1) and np.ptp(v1[:, 0]) > np.ptp(v0[:, 0]) * 1.19),
+    ({"kind": "bob", "axis": "y", "speed": 0.25, "amp": 0.5}, lambda c0, c1, v0, v1: np.allclose(c1 - c0, [0, 0.5, 0])),
+    ({"kind": "swing", "axis": "z", "speed": 0.25, "amp": 40, "pivot": [0, 0, 0]}, lambda c0, c1, v0, v1: abs(np.degrees(np.arctan2(c1[1], c1[0])) - 40) < 1e-6)])
+def test_each_kind_of_motion_moves_the_part_correctly(anim, check):
+    b = O.build(anim_scene(**anim)); V0, c0 = O.animate(b, 0.0); V1, c1 = O.animate(b, 1.0)
+    assert check(c0[0], c1[0], V0[b.ranges[0][0]:b.ranges[0][1]], V1[b.ranges[0][0]:b.ranges[0][1]])
+    assert np.allclose(V0, b.V) and np.allclose(V1[b.ranges[1][0]:], b.V[b.ranges[1][0]:]) and np.allclose(c1[1], c0[1])         # t=0 is the model as designed; static parts never move
+
+
+def test_static_models_cost_nothing_and_old_tuples_still_render():
+    sc = O.parse_spec({"parts": [P()]}); b = O.build(sc)
+    assert O.animate(b, 5.0)[0] is b.V
+    t5 = tuple(b[:5]); assert O.animate(t5, 5.0)[0] is t5[0]
+
+
+def test_the_builtins_really_move_and_the_new_ones_exist():
+    ss = O.build(O.find_builtin("solar system")); earth = next(i for i, p in enumerate(ss.parts) if p.label == "Earth")
+    c0, c1 = O.animate(ss, 0)[1][earth], O.animate(ss, 3)[1][earth]
+    assert not np.allclose(c0, c1) and abs(np.linalg.norm(c0) - np.linalg.norm(c1)) < 1e-9                  # orbits: changes place, keeps its distance
+    wm = O.build(O.find_builtin("a wind turbine")); hub = next(i for i, p in enumerate(wm.parts) if p.label == "hub"); blade = next(i for i, p in enumerate(wm.parts) if p.label == "blade")
+    assert np.allclose(O.animate(wm, 0)[1][hub], O.animate(wm, 2)[1][hub]) and not np.allclose(O.animate(wm, 0)[1][blade], O.animate(wm, 2)[1][blade])       # blades turn round a fixed hub
+    assert O.find_builtin("earth and moon").name == "Earth and Moon" and O.find_builtin("the animated atom").name == "Atom"
+    for name in O.BUILTIN:
+        assert any(p.anim for p in O.build(O.find_builtin(name)).parts), name                                 # every built-in has something moving
+
+
+def test_frames_differ_over_time_and_the_view_clock_can_be_paused():
+    sc = O.find_builtin("solar system"); b = O.build(sc)
+    def frame(t):
+        im = QImage(800, 500, QImage.Format.Format_RGB32); im.fill(QColor(8, 12, 20)); p = QPainter(im); O.render(p, b, QRect(0, 0, 800, 500), 0.5, 0.3, 1.0, False, t); p.end(); return lit(im)
+    assert (frame(0.0) != frame(2.5)).sum() > 200
+    v = O.ObjectView()
+    for _ in range(10): v.step(0.1)
+    assert v.t == pytest.approx(1.0); v.anim_on = False
+    for _ in range(10): v.step(0.1)
+    assert v.t == pytest.approx(1.0); v.reset(); assert v.t == pytest.approx(1.0) and v.anim_on is False        # reset turns the view back, not the clock
+
+
+class SeqHub:
+    """First `fail_tiers` tiers raise; then replies come from `texts` in order."""
+    def __init__(self, texts, fail_tiers=()): self.texts, self.fail_tiers, self.tiers = list(texts), set(fail_tiers), []
+    def ask(self, req):
+        self.tiers.append(req.min_tier)
+        if req.min_tier in self.fail_tiers:
+            from core.ai.types import AIError
+            raise AIError("unavailable", "no AI provider is configured and healthy for this request")
+        return types.SimpleNamespace(text=self.texts.pop(0) if len(self.texts) > 1 else self.texts[0])
+
+
+GOODSPEC = json.dumps({"name": "Gadget", "parts": [P("box", size=(1,))]})
+
+
+def test_the_designer_falls_back_to_any_connected_ai_and_retries_bad_json():
+    h = SeqHub([GOODSPEC], fail_tiers={1}); assert O.make_spec(h, "gadget").name == "Gadget" and h.tiers == [1, 0]               # only light models connected: still works
+    h = SeqHub(["sorry, no", GOODSPEC]); assert O.make_spec(h, "gadget").name == "Gadget" and h.tiers == [1, 1]                  # one retry with the problem pointed out
+    h = SeqHub(["nope", "nope again", "still nope", "no"]); 
+    with pytest.raises(O.ModelError, match="usable|AI"): O.make_spec(h, "gadget")
+
+
+def test_errors_say_what_is_wrong_and_what_to_do():
+    from core.ai.types import AIError
+    for kind, word in (("auth", "key was rejected"), ("rate_limit", "quota"), ("unavailable", "no healthy AI"), ("network", "internet"), ("timeout", "too long")):
+        m = O.explain_ai_error(AIError(kind, "x")); assert word in m and "AI PROVIDERS" in m
+    h = SeqHub([GOODSPEC], fail_tiers={0, 1})
+    with pytest.raises(O.ModelError, match="no healthy AI") as e: O.make_spec(h, "gadget")
+    import actions.show_object as A
+    monkey_hub = h; import core.ai as cai
+    old = cai.get_hub; cai.get_hub = lambda: monkey_hub
+    try:
+        out = A.show_object({"object": "gadget"}, types.SimpleNamespace(camera_object=lambda s: None))
+    finally: cai.get_hub = old
+    assert "could not build a 3D model of 'gadget'" in out and "no healthy AI" in out and "Test all" in out and "Sir" not in out
+
+
+def test_the_screen_animates_by_itself_and_a_pauses_it():
+    st = CameraStage(capture=lambda: Cam(), tracker=types.SimpleNamespace(detect=lambda r, t: [])); st.resize(900, 560); st.start(fullscreen=False)
+    st.show_object(O.find_builtin("solar system")); wait(lambda: st.view.t > 0.5, 4)
+    t1 = st.view.t; assert t1 > 0.4
+    QTest.keyClick(st, Qt.Key.Key_A); time.sleep(0.3); _APP.processEvents(); t2 = st.view.t; time.sleep(0.3); _APP.processEvents()
+    assert st.view.t == t2 and not st.view.anim_on
+    QTest.keyClick(st, Qt.Key.Key_A); wait(lambda: st.view.t > t2 + 0.2, 3); assert st.view.t > t2
+    st.close_stage()

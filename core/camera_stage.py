@@ -164,9 +164,13 @@ class CameraStage(QWidget):
                 self.tracker = self._G.MediaPipeHands(num_hands=2)
             except Exception as ex:
                 self.gesture_note = f"gestures off: {str(ex)[:60]}"
-        cap = self._open()
+        try:
+            cap = self._open()
+        except Exception as ex:                                        # no camera (busy, blocked, desktop PC): the 3D view and the words still work
+            cap, self.error, self.tracker = None, f"No camera ({str(ex)[:70]}): showing the screen without it", None
         self._stop.clear()
-        self._thread = threading.Thread(target=self._loop, args=(cap,), daemon=True, name="camera-stage"); self._thread.start()
+        if cap is not None:
+            self._thread = threading.Thread(target=self._loop, args=(cap,), daemon=True, name="camera-stage"); self._thread.start()
         self.showFullScreen() if fullscreen else self.show()
         self.raise_(); self.activateWindow()
 
@@ -216,6 +220,8 @@ class CameraStage(QWidget):
         elif e.key() == Qt.Key.Key_M:                                  # M: minimise / restore both side panels
             both = self.left_open or self.right_open
             self.left_open = self.right_open = not both
+        elif e.key() == Qt.Key.Key_A:                                  # A: pause / resume the object's animation
+            self.view.anim_on = not self.view.anim_on
         elif e.key() == Qt.Key.Key_H:
             self.right_open = not self.right_open
 
@@ -226,8 +232,11 @@ class CameraStage(QWidget):
         if self._img is not None:                                    # fill the screen with the picture (cropped, not stretched)
             pm = QPixmap.fromImage(self._img).scaled(W, H, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
             p.drawPixmap((W - pm.width()) // 2, (H - pm.height()) // 2, pm)
-        elif self.error:
-            p.setPen(QColor(255, 120, 120)); p.setFont(QFont("Arial", 20)); p.drawText(self.rect(), int(Qt.AlignmentFlag.AlignCenter), self.error)
+        else:                                                          # no picture (yet, or no camera): a calm dark-blue backdrop, with the reason if there is one
+            from PyQt6.QtGui import QLinearGradient
+            g = QLinearGradient(0, 0, 0, H); g.setColorAt(0, QColor(8, 20, 38)); g.setColorAt(1, QColor(2, 6, 14)); p.fillRect(0, 0, W, H, g)
+            if self.error:
+                p.setPen(QColor(255, 190, 120)); p.setFont(QFont("Arial", max(10, H // 70))); p.drawText(24, 40 + H // 22, self.error)
         p.setFont(QFont("Arial", max(10, H // 70), QFont.Weight.Bold)); p.setPen(QColor(0, 230, 255, 230))
         p.drawText(24, 40, "● LIVE" + (f"   ·   {self._fleet()}" if self._fleet() else "")); p.setPen(QColor(255, 255, 255, 150)); p.drawText(24, 40 + H // 40, "Esc to close")
         pw, top, bot = int(W * 0.23), 70, 60
@@ -235,12 +244,12 @@ class CameraStage(QWidget):
         edge_l, edge_r = (L.right() + 16 if self.left_open else 64), (R.left() - 16 if self.right_open else W - 64)
         if self._built is not None:                                   # the 3D object floats in the middle, between the side panels
             p.fillRect(0, 0, W, H, QColor(0, 0, 0, 90))
-            self._O3.render(p, self._built, QRect(int(edge_l), int(H * 0.06), int(edge_r - edge_l), int(H * 0.72)), self.view.yaw, self.view.pitch, self.view.zoom, self._labels)
+            self._O3.render(p, self._built, QRect(int(edge_l), int(H * 0.06), int(edge_r - edge_l), int(H * 0.72)), self.view.yaw, self.view.pitch, self.view.zoom, self._labels, self.view.t)
             credit = getattr(self.scene, "credit", "") or getattr(self.scene, "source", "")
             if credit:
                 p.setPen(QColor(255, 255, 255, 130)); p.setFont(QFont("Arial", max(9, H // 80))); p.drawText(int(edge_l), int(H * 0.80), f"Model: {credit}")
         p.setPen(QColor(255, 255, 255, 150)); p.setFont(QFont("Arial", max(10, H // 70)))
-        p.drawText(24, H - 24, "Hand = turn · two hands = zoom · fist = reset · swipe ←→ facts, ↑↓ history · 3 fingers = hide/show text · OK = history · M = minimise · Esc = close"
+        p.drawText(24, H - 24, "Hand = turn · two hands = zoom · fist = reset · swipe ←→ facts, ↑↓ history · 3 fingers = hide/show text · OK = history · M = minimise · A = pause motion · Esc = close"
                    + (f"   [{self.gesture_note}]" if self.gesture_note else ""))
         if self._last_hands:                                          # what the camera sees of your hands
             p.setPen(QColor(0, 230, 255, 120))

@@ -86,10 +86,12 @@ def test_escape_closes_it_and_releases_the_camera():
     assert closed and cam.released and not st.isVisible()
 
 
-def test_a_busy_camera_gives_a_clear_error_and_a_stopped_one_is_shown(monkeypatch):
+def test_a_missing_camera_does_not_stop_the_screen_and_a_stopped_one_is_shown(monkeypatch):
     import cv2
     monkeypatch.setattr(cv2, "VideoCapture", lambda *a, **k: types.SimpleNamespace(isOpened=lambda: False))
-    with pytest.raises(RuntimeError, match="could not be opened"): CameraStage().start(fullscreen=False)
+    st = CameraStage(tracker=types.SimpleNamespace(detect=lambda r, t: [])); st.resize(800, 500); st.start(fullscreen=False)
+    assert st.isVisible() and "No camera" in st.error and st._thread is None and st.tracker is None        # still opens: 3D and words work without a camera
+    st.show_object(O.find_builtin("atom")); st.repaint(); assert lit(grab(st), 250, 550).sum() > 500; st.close_stage()
     st = CameraStage(capture=lambda: Cam(2)); st.start(fullscreen=False)
     assert wait(lambda: "stopped" in st.error); st.close_stage()
 

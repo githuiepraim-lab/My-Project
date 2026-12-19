@@ -12,11 +12,13 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import numpy as np
 
 SHAPES = ("sphere", "box", "cylinder", "cone", "torus", "disc")
-MAX_PARTS, MAX_FACES = 60, 3600
+MAX_PARTS, MAX_FACES = 80, 3600
+ANIMS = ("spin", "orbit", "pulse", "bob", "swing")
 
 
 @dataclass
@@ -26,6 +28,8 @@ class Part:
     size: tuple
     color: str
     label: str = ""
+    rot: tuple = (0.0, 0.0, 0.0)        # degrees about x, y, z (so a cylinder can lie on its side, a wheel can face sideways)
+    anim: dict | None = None            # {"kind": spin|orbit|pulse|bob|swing, "axis": x|y|z, "speed": deg/s (Hz for pulse/bob/swing), "amp": ..., "pivot": [x,y,z]}
 
 
 @dataclass
@@ -46,6 +50,20 @@ def _num(v, lo, hi, default):
         return default
 
 
+def _anim(a):
+    """Validate an animation request from an untrusted spec; None if it is not usable."""
+    if not isinstance(a, dict) or a.get("kind") not in ANIMS:
+        return None
+    k, axis = a["kind"], str(a.get("axis", "y")).lower()
+    axis = axis if axis in ("x", "y", "z") else "y"
+    deg = k in ("spin", "orbit")
+    out = {"kind": k, "axis": axis, "speed": _num(a.get("speed"), -720 if deg else 0.05, 720 if deg else 3.0, 45.0 if deg else 0.5),
+           "amp": _num(a.get("amp"), 0.0, {"pulse": 0.5, "bob": 1.5, "swing": 90.0}.get(k, 0.0), {"pulse": 0.08, "bob": 0.1, "swing": 30.0}.get(k, 0.0))}
+    if isinstance(a.get("pivot"), (list, tuple)) and len(a["pivot"]) == 3:
+        out["pivot"] = [_num(v, -3, 3, 0.0) for v in a["pivot"]]
+    return out
+
+
 def parse_spec(data) -> Scene:
     """Validate and clamp an untrusted spec (dict or JSON text). Never raises on odd values; raises ValueError if there is nothing to draw."""
     if isinstance(data, str):
@@ -64,9 +82,16 @@ def parse_spec(data) -> Scene:
         sz = [(_num(v, 0.02, 3, 0.3)) for v in (list(p.get("size") or [0.3]) + [None, None])[:3]]
         sz = [sz[0], sz[1] if p.get("size") and len(p["size"]) > 1 else sz[0], sz[2] if p.get("size") and len(p["size"]) > 2 else sz[0]]
         col = str(p.get("color", "#888888"))
-        parts.append(Part(p["shape"], tuple(pos), tuple(sz), col if re.fullmatch(r"#[0-9a-fA-F]{6}", col) else "#888888", str(p.get("label", ""))[:40]))
+        rot = tuple(_num(v, -360, 360, 0.0) for v in (list(p.get("rot") or [0, 0, 0]) + [0, 0, 0])[:3])
+        part = Part(p["shape"], tuple(pos), tuple(sz), col if re.fullmatch(r"#[0-9a-fA-F]{6}", col) else "#888888", str(p.get("label", ""))[:40], rot, _anim(p.get("anim")))
+        parts.append(part)
+        mir = str(p.get("mirror", "")).lower()
+        if mir in ("x", "y", "z") and len(parts) < MAX_PARTS:                       # "mirror": "x" -> the same part reflected (left/right wheels, wings, legs)
+            i = "xyz".index(mir); m = list(pos); m[i] = -m[i]
+            parts.append(Part(part.shape, tuple(m), part.size, part.color, "", part.rot, part.anim))
     if not parts:
         raise ValueError("the spec had no drawable parts")
+    parts = parts[:MAX_PARTS]
     facts = [str(f)[:160] for f in (data.get("facts") or [])[:8] if str(f).strip()]
     return Scene(str(data.get("name", "object"))[:40], facts, parts)
 
@@ -113,7 +138,19 @@ def _torus(R, r, rz, nu=14, nv=8):
     return np.array(v, float), np.array(f)
 
 
+def _rotm(rot):
+    rx, ry, rz = (math.radians(v) for v in rot)
+    Rx = np.array([[1, 0, 0], [0, math.cos(rx), -math.sin(rx)], [0, math.sin(rx), math.cos(rx)]]); Ry = np.array([[math.cos(ry), 0, math.sin(ry)], [0, 1, 0], [-math.sin(ry), 0, math.cos(ry)]])
+    Rz = np.array([[math.cos(rz), -math.sin(rz), 0], [math.sin(rz), math.cos(rz), 0], [0, 0, 1]])
+    return Rz @ Ry @ Rx
+
+
 def mesh(p: Part, detail: float = 1.0):
+    v, f = _mesh(p, detail)
+    return (v @ _rotm(p.rot).T if any(p.rot) else v), f
+
+
+def _mesh(p: Part, detail: float = 1.0):
     sx, sy, sz = p.size
     if p.shape == "sphere":
         return _sphere(sx, sy, sz, max(4, int(8 * detail)), max(6, int(12 * detail)))
@@ -128,20 +165,61 @@ def mesh(p: Part, detail: float = 1.0):
     return _torus(sx, sy, sx, max(8, int(14 * detail)), max(5, int(8 * detail)))
 
 
+class Built(NamedTuple):
+    """A ready-to-draw scene. The first five fields are the classic tuple, so `V, F, C, centres, names = built[:5]` still works."""
+    V: np.ndarray
+    F: np.ndarray
+    C: np.ndarray
+    centres: np.ndarray
+    labels: list
+    ranges: list = []                   # (first vertex, last vertex) of each part
+    parts: list = []
+
+
 def build(scene: Scene):
-    """-> (verts, faces, face colours (N,3), part centres, labels). Detail drops automatically for big scenes so frames stay fast."""
+    """-> Built. Detail drops automatically for big scenes so frames stay fast."""
     detail = 1.0
     while True:
-        V, F, C, offs = [], [], [], 0
+        V, F, C, offs, ranges = [], [], [], 0, []
         for p in scene.parts:
             v, f = mesh(p, detail)
-            V.append(v + np.array(p.pos)); F.append(f + offs); offs += len(v)
+            V.append(v + np.array(p.pos)); F.append(f + offs); ranges.append((offs, offs + len(v))); offs += len(v)
             rgb = tuple(int(p.color[i:i + 2], 16) for i in (1, 3, 5))
             C.append(np.tile(rgb, (len(f), 1)))
         if sum(len(f) for f in F) <= MAX_FACES or detail < 0.5:
             break
         detail *= 0.7
-    return (np.vstack(V), np.vstack(F), np.vstack(C).astype(float), np.array([p.pos for p in scene.parts], float), [p.label for p in scene.parts])
+    return Built(np.vstack(V), np.vstack(F), np.vstack(C).astype(float), np.array([p.pos for p in scene.parts], float), [p.label for p in scene.parts], ranges, list(scene.parts))
+
+
+def _axis_rot(axis: str, deg: float):
+    return _rotm({"x": (deg, 0, 0), "y": (0, deg, 0), "z": (0, 0, deg)}[axis])
+
+
+def _move(pts: np.ndarray, centre: np.ndarray, a: dict, t: float) -> np.ndarray:
+    """Where `pts` (a part's vertices, or its centre) are at time t for animation `a`."""
+    k, ax, sp = a["kind"], a["axis"], a["speed"]
+    piv = np.array(a["pivot"], float) if a.get("pivot") else (np.zeros(3) if k == "orbit" else centre)
+    if k in ("spin", "orbit"):
+        return (pts - piv) @ _axis_rot(ax, sp * t).T + piv
+    if k == "swing":
+        return (pts - piv) @ _axis_rot(ax, a["amp"] * math.sin(2 * math.pi * sp * t)).T + piv
+    if k == "pulse":
+        return (pts - centre) * (1 + a["amp"] * math.sin(2 * math.pi * sp * t)) + centre
+    d = np.zeros(3); d["xyz".index(ax)] = a["amp"] * math.sin(2 * math.pi * sp * t)
+    return pts + d                                                   # bob
+
+
+def animate(b, t: float):
+    """(vertices, part centres) at time t. Only parts with an animation are recomputed, so a mostly-static model costs nothing extra."""
+    if len(b) < 7 or not any(p.anim for p in b[6]):                 # a plain 5-tuple (downloaded models) has nothing to animate
+        return b[0], b[3]
+    V, cen = b.V.copy(), b.centres.copy()
+    for i, p in enumerate(b.parts):
+        if p.anim:
+            lo, hi = b.ranges[i]; c0 = b.centres[i]
+            V[lo:hi] = _move(b.V[lo:hi], c0, p.anim, t); cen[i] = _move(c0[None], c0, p.anim, t)[0]
+    return V, cen
 
 
 def project(V: np.ndarray, yaw: float, pitch: float, zoom: float, w: float, h: float):
@@ -155,11 +233,13 @@ def project(V: np.ndarray, yaw: float, pitch: float, zoom: float, w: float, h: f
     return np.stack([w / 2 + P[:, 0] * k, h / 2 - P[:, 1] * k], 1), P, R
 
 
-def render(painter, scene_data, rect, yaw: float, pitch: float, zoom: float = 1.0, labels: bool = True) -> None:
+def render(painter, scene_data, rect, yaw: float, pitch: float, zoom: float = 1.0, labels: bool = True, t: float = 0.0) -> None:
     """Draw a built scene (see build()) into `rect` of a QPainter, flat-shaded, far faces first."""
     from PyQt6.QtCore import QPointF
     from PyQt6.QtGui import QColor, QFont, QPen, QPolygonF
-    V, F, C, centres, names = scene_data
+    V, F, C, centres, names = scene_data[:5]
+    if len(scene_data) > 5:
+        V, centres = animate(scene_data, t)                       # moving parts, if any
     xy, P, R = project(V, yaw, pitch, zoom, rect.width(), rect.height())
     a, b, c = P[F[:, 0]], P[F[:, 1]], P[F[:, 2]]
     n = np.cross(b - a, c - a); n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
@@ -199,11 +279,13 @@ class ObjectView:
     """yaw/pitch/zoom with inertia and a slow idle spin. Nothing here needs a camera: feed it nudges or hands."""
     def __init__(self) -> None:
         self.yaw, self.pitch, self.zoom, self.vyaw, self.vpitch, self.idle = 0.5, 0.25, 1.0, 0.0, 0.0, 0.0
+        self.t, self.anim_on = 0.0, True                               # animation clock; A pauses it
         self._prev: tuple | None = None
         self._prev_dist: float | None = None
 
     def reset(self) -> None:
-        self.__init__()
+        keep = (self.t, self.anim_on)
+        self.__init__(); self.t, self.anim_on = keep
 
     def nudge(self, dyaw: float, dpitch: float) -> None:
         self.vyaw += dyaw; self.vpitch += dpitch; self.idle = 0.0
@@ -212,6 +294,8 @@ class ObjectView:
         self.zoom = min(3.0, max(0.35, self.zoom * k)); self.idle = 0.0
 
     def step(self, dt: float) -> None:
+        if self.anim_on:
+            self.t += dt
         self.yaw += self.vyaw * dt; self.pitch = max(-1.4, min(1.4, self.pitch + self.vpitch * dt))
         damp = math.exp(-2.5 * dt); self.vyaw *= damp; self.vpitch *= damp
         self.idle += dt
@@ -269,29 +353,92 @@ BUILTIN = {
 }
 
 
+def _decorate_builtins() -> None:
+    def an(kind, axis="y", speed=30.0, amp=0.0, pivot=None):
+        a = {"kind": kind, "axis": axis, "speed": speed, "amp": amp}
+        if pivot: a["pivot"] = pivot
+        return a
+    speeds = {"Sun": an("spin", "y", 12), "Mercury": an("orbit", "y", 50), "Earth": an("orbit", "y", 22), "Mars": an("orbit", "y", 12)}
+    for p in BUILTIN["solar system"]["parts"]:
+        if p.get("label") in speeds: p["anim"] = speeds[p["label"]]
+    el = [p for p in BUILTIN["atom"]["parts"] if p["shape"] == "sphere" and p["color"] == "#40c0ff"]
+    for p, a in zip(el, (an("orbit", "y", 110), an("orbit", "x", 75))): p["anim"] = a
+    for p in BUILTIN["dna"]["parts"]: p["anim"] = an("orbit", "y", 25)
+    BUILTIN["torus"]["parts"][0]["anim"] = an("spin", "x", 25)
+    BUILTIN["cube"]["parts"][0]["anim"] = an("pulse", "y", 0.4, 0.06)
+    BUILTIN["pyramid"]["parts"][0]["anim"] = an("bob", "y", 0.5, 0.1)
+    hub = [0, 0.7, 0.5]
+    blades = [{"shape": "box", "pos": [0, 0.7 + 0.75, 0.5], "size": [0.07, 0.75, 0.02], "color": "#f2f2f2", "anim": an("spin", "z", 80, 0, hub)},
+              {"shape": "box", "pos": [0, 0.7 - 0.75, 0.5], "size": [0.07, 0.75, 0.02], "color": "#f2f2f2", "anim": an("spin", "z", 80, 0, hub)},
+              {"shape": "box", "pos": [0.75, 0.7, 0.5], "size": [0.75, 0.07, 0.02], "color": "#f2f2f2", "anim": an("spin", "z", 80, 0, hub), "label": "blade"},
+              {"shape": "box", "pos": [-0.75, 0.7, 0.5], "size": [0.75, 0.07, 0.02], "color": "#f2f2f2", "anim": an("spin", "z", 80, 0, hub)}]
+    BUILTIN["windmill"] = {"name": "Wind turbine", "facts": ["Wind turns the blades; a generator turns that motion into electricity.", "Large turbines can have blades over 80 m long.", "Power rises with the cube of wind speed."],
+                           "parts": [{"shape": "cone", "pos": [0, -0.6, 0], "size": [0.45, 1.3, 0.45], "color": "#dcdcdc", "label": "tower"}, {"shape": "sphere", "pos": hub, "size": [0.14, 0.14, 0.14], "color": "#888888", "label": "hub"}] + blades}
+    BUILTIN["earth"] = {"name": "Earth and Moon", "facts": ["Earth turns once a day; the Moon circles it about every 27 days.", "About 71% of Earth's surface is water.", "The Moon is about 384,000 km away."],
+                        "parts": [{"shape": "sphere", "pos": [0, 0, 0], "size": [0.9, 0.9, 0.9], "color": "#2f6fd0", "label": "Earth", "anim": an("spin", "y", 25)}] +
+                                 [{"shape": "sphere", "pos": [x, y, z], "size": [0.28, 0.12, 0.28], "color": "#3f9a4a", "anim": an("orbit", "y", 25)} for x, y, z in ((0.55, 0.3, 0.55), (-0.5, 0.1, 0.65), (0.1, 0.55, -0.6), (-0.6, -0.3, -0.5))] +
+                                 [{"shape": "sphere", "pos": [2.0, 0.2, 0], "size": [0.22, 0.22, 0.22], "color": "#b8b8b8", "label": "Moon", "anim": an("orbit", "y", 14)}]}
+
+
+_decorate_builtins()
+
+
 def find_builtin(name: str) -> Scene | None:
-    key = re.sub(r"\b(the|a|an|3d|model|of)\b", "", name.lower()).strip()
+    key = re.sub(r"\b(the|a|an|3d|model|of|animated|animation)\b", "", name.lower()).strip()
+    key = {"wind turbine": "windmill", "turbine": "windmill", "wind mill": "windmill", "earth and moon": "earth", "moon": "earth", "planet earth": "earth", "globe": "earth"}.get(key, key)
     for k, spec in BUILTIN.items():
         if k == key or k in key.split() or key == k.replace(" ", ""):
             return parse_spec(spec)
     return None
 
 
-SPEC_PROMPT = ("You design tiny 3D models. Reply ONLY JSON: "
-               '{"name":"...","facts":["3-6 short true facts"],"parts":[{"shape":"sphere|box|cylinder|cone|torus|disc","pos":[x,y,z],"size":[a,b,c],"color":"#rrggbb","label":"part name"}]}. '
-               "Units: whole object fits within ±2. sphere size=radii; box size=half-extents; cylinder size=[radius, half-height, radius] (axis up); cone size=[base radius, half-height, base radius]; "
-               "torus size=[major, minor, major]. Use 8-30 parts, real colours, label the 4-8 most important parts. Be accurate; do not invent facts.")
+SPEC_PROMPT = ("You design small 3D models that are drawn from simple shapes and can MOVE. Reply ONLY JSON: "
+               '{"name":"...","facts":["3-6 short true facts"],"parts":[{"shape":"sphere|box|cylinder|cone|torus|disc","pos":[x,y,z],"size":[a,b,c],"color":"#rrggbb",'
+               '"label":"part name","rot":[rx,ry,rz],"mirror":"x","anim":{"kind":"spin|orbit|pulse|bob|swing","axis":"x|y|z","speed":90,"amp":0.1,"pivot":[x,y,z]}}]}. '
+               "Units: the whole object fits within +-2, y is up. sphere size=radii; box size=half-extents; cylinder size=[radius, half-height, radius] with its axis along y; "
+               "cone size=[base radius, half-height, base radius] (apex up); torus size=[major, minor, major] lying flat. "
+               "'rot' is in DEGREES (rotate a cylinder 90 about x to lay it along z; wheels need this). 'mirror':'x' adds the same part reflected across x (left/right wheels, wings, legs). "
+               "'anim': spin = turn in place (speed deg/s); orbit = circle the pivot (default the origin); swing = rock back and forth (amp degrees, speed Hz, pivot = the hinge); "
+               "pulse = grow/shrink (amp 0.05-0.2, speed Hz); bob = move up/down (amp units, speed Hz). Animate what really moves in real life (wheels spin, blades turn, a heart pulses, a pendulum swings, planets orbit). "
+               "Use 12-50 parts, realistic proportions and colours, label the 4-8 most important parts. Be accurate; do not invent facts. "
+               'Example for a wind turbine: {"name":"Wind turbine","facts":["..."],"parts":[{"shape":"cone","pos":[0,-0.6,0],"size":[0.45,1.3,0.45],"color":"#dddddd","label":"tower"},'
+               '{"shape":"box","pos":[0,1.45,0.5],"size":[0.07,0.75,0.02],"color":"#ffffff","anim":{"kind":"spin","axis":"z","speed":80,"pivot":[0,0.7,0.5]}}]}. '
+               'Example for a car wheel pair: {"shape":"cylinder","pos":[0.7,-0.3,0.9],"size":[0.3,0.1,0.3],"color":"#222222","rot":[0,0,90],"mirror":"x","anim":{"kind":"spin","axis":"x","speed":240}}.')
+
+
+class ModelError(RuntimeError):
+    """A 3D model could not be made; the message says why in words the user can act on."""
+
+
+def explain_ai_error(e: Exception) -> str:
+    kind = getattr(e, "kind", "")
+    hint = {"auth": "an AI key was rejected", "rate_limit": "the AI quota is used up right now", "unavailable": "no healthy AI is connected",
+            "network": "there is no internet route to the AI", "timeout": "the AI took too long"}.get(kind, "the AI request failed")
+    return f"{hint} ({str(e)[:120]}). Open the AI PROVIDERS window and press Test all."
 
 
 def make_spec(hub, request: str) -> Scene:
-    """Built-in model if there is one, else ask the AI for a spec (one short call)."""
+    """Built-in model if there is one, else ask the AI for a spec. Asks for a strong model first, then ANY connected model (the old
+    version demanded a mid-strength model and failed outright when only light ones were connected); retries once if the JSON is unusable."""
     s = find_builtin(request)
     if s:
         return s
     from core.ai.types import Request
-    r = hub.ask(Request(messages=[{"role": "user", "content": f"Object: {request[:120]}"}], system=SPEC_PROMPT, task="code", min_tier=1,
-                        max_output_tokens=1400, timeout=90, cacheable=False))
-    return parse_spec(r.text)
+    msgs = [{"role": "user", "content": f"Object: {request[:120]}"}]
+    last: Exception | None = None
+    for tier in (1, 0):
+        for attempt in range(2):
+            try:
+                r = hub.ask(Request(messages=msgs, system=SPEC_PROMPT, task="code", min_tier=tier, max_output_tokens=2800, timeout=90, cacheable=False))
+            except Exception as e:
+                last = e
+                break                                                  # this tier has nobody: try the next
+            try:
+                return parse_spec(r.text)
+            except (ValueError, KeyError) as e:
+                last = e
+                msgs = msgs[:1] + [{"role": "assistant", "content": r.text[:1500]}, {"role": "user", "content": f"That was not usable ({str(e)[:80]}). Reply with ONLY the JSON."}]
+    raise ModelError(explain_ai_error(last) if last is not None else "the AI gave no usable model")
 
 
 FACTS_PROMPT = "Give 4 short, true, specific facts about the object, each under 20 words. Reply ONLY JSON: {\"facts\": [\"...\"]}. If unsure of something, leave it out."
